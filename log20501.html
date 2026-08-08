@@ -1,0 +1,396 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD HTML 4.01//EN">
+<html>
+    <head>
+        <link rel="stylesheet" href="style.css">
+        <title>Logic - Day ahead price curve</title>
+        <style>
+            body { background: none; }
+        </style>
+        <meta http-equiv="Content-Type" content="text/html;charset=utf-8">
+    </head>
+    <body>
+        <div class="top-title">Day ahead price curve</div>
+        <div class="nav">
+            <a href="javascript:history.back()">Previous</a> /
+            <a href="javascript:history.forward()">Next</a> |
+            <a href="hlpsearch.html">Search</a> |
+            <a href="index.html">Help</a> /
+            <a href="logic.html">Logic</a> / Day ahead price curve
+        </div>
+
+        <!-- Table of Contents -->
+        <div class="index">
+            <div class="index-title"><a id="doc_index_1_"></a>Contents</div>
+            <div class="t-line">
+                <div class="t-chapter"><a href="#auto_index_anchor_1_">1.</a></div>
+                <div class="t-text"><a href="#auto_index_anchor_1_">Description</a></div>
+            </div>
+            <div class="t-line">
+                <div class="t-chapter"><a href="#auto_index_anchor_2_">2.</a></div>
+                <div class="t-text"><a href="#auto_index_anchor_2_">Inputs</a></div>
+            </div>
+            <div class="t-line">
+                <div class="t-chapter"><a href="#auto_index_anchor_3_">3.</a></div>
+                <div class="t-text"><a href="#auto_index_anchor_3_">Outputs</a></div>
+            </div>
+            <div class="t-line">
+                <div class="t-chapter"><a href="#auto_index_anchor_4_">4.</a></div>
+                <div class="t-text"><a href="#auto_index_anchor_4_">Other</a></div>
+            </div>
+        </div>
+
+        <!-- Content -->
+        <div class="content">
+
+            <!-- Chapter 1 - Description -->
+            <div class="topic">
+                <h2 class="t-line">
+                    <a id="auto_index_anchor_1_"></a>
+                    <span class="t-chapter">1.</span>
+                    <span class="t-text">Description</span>
+                </h2>
+                <div class="descr">
+                    This module fetches the EPEX day ahead electricity price curve
+                    (EnergyZero API by default, or a compatible local proxy),
+                    normalises it into control blocks and publishes raw figures only.
+                    It deliberately makes no decisions: all comparison and state
+                    logic belongs in the graphical logic editor, built from standard
+                    blocks such as comparators, so it stays visible and adjustable
+                    for the customer.
+                    <br><br>
+                    Raw prices are converted to an all in price per kWh:
+                    (raw price + Surcharge) * (1 + Vat / 100).
+                    The source resolution is detected automatically from the data:
+                    since 1 October 2025 the European day ahead market publishes 96
+                    quarter hour prices per day instead of 24 hourly prices, and the
+                    module handles either without configuration. Raw points are
+                    averaged into blocks of BlockMinutes; the block length is never
+                    shorter than the detected step and is always rounded down to a
+                    whole multiple of it.
+                    <br><br>
+                    The curve is fetched once per day around 13:00 local time, at
+                    start up when the stored data is stale, on any change of the
+                    Trigger input, and 900 seconds after a failed attempt. The last
+                    successful curve is stored, so a restart or a failed fetch keeps
+                    working on the last known data. Outputs are recalculated on
+                    every block boundary.
+                    <br><br>
+                    Typical wiring with standard blocks: compare PriceNow against
+                    ThrCheap with a comparator to release a heat pump or wallbox,
+                    compare PriceNow against ThrExpensive to shed comfort loads, or
+                    compare Rank against a fixed number to run a load in the N
+                    cheapest blocks of the day.
+                </div>
+
+                <div class="alert-box ibox-warn">
+                    <div class="box-title">Important</div>
+                    <div class="box-text">
+                        <div class="descr">
+                            When no valid data is available, or the data is older
+                            than 36 hours, every price output is set to 0, Rank and
+                            BlocksKnown are set to 0, and the Heartbeat output stops
+                            toggling. Always supervise the module with a watchdog
+                            (staircase light block) on Heartbeat: a price of 0 would
+                            otherwise read as extremely cheap to a comparator and
+                            could switch loads on at the wrong moment.
+                        </div>
+                    </div>
+                </div>
+
+                <div class="alert-box ibox-hint">
+                    <div class="box-title">Note</div>
+                    <div class="box-text">
+                        <div class="descr">
+                            The fetch runs in a background thread with a 20 second
+                            timeout and never blocks the logic engine. Besides the
+                            EnergyZero response shape, the parser accepts common
+                            variants from a local proxy: a top level list, list keys
+                            named prices, data or items, value keys price, Price or
+                            value, and timestamp keys readingDate, ReadingDate,
+                            datetime, start or time.
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Chapter 2 - Inputs -->
+            <h2 class="t-line">
+                <a id="auto_index_anchor_2_"></a>
+                <span class="t-chapter">2.</span>
+                <span class="t-text">Inputs</span>
+            </h2>
+            <div>
+                <table class="table-in">
+                    <tr>
+                        <th class="io-nr center">No.</th>
+                        <th class="io-name">Name</th>
+                        <th class="io-init center">Initialisation</th>
+                        <th class="io-descr">Description</th>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">1</td>
+                        <td class="io-name">Trigger - any change forces an immediate fetch</td>
+                        <td class="io-init center">0</td>
+                        <td class="io-descr">
+                            <div class="descr">Any change of value on this input starts an
+                            immediate fetch of the price curve, independent of the daily
+                            schedule.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">2</td>
+                        <td class="io-name">SourceUrl - day ahead price API endpoint</td>
+                        <td class="io-init string center">https://api.energyzero.nl/v1/energyprices</td>
+                        <td class="io-descr">
+                            <div class="descr">URL of the price API. When the URL contains no
+                            query part, the module appends the EnergyZero parameters
+                            (fromDate, tillDate, interval, usageType, inclBtw) itself. A URL
+                            that already carries a query string is used unchanged, for
+                            example a local proxy.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">3</td>
+                        <td class="io-name">IntervalParam - raw interval value passed to the API</td>
+                        <td class="io-init center">4</td>
+                        <td class="io-descr">
+                            <div class="descr">Raw value of the interval query parameter sent
+                            to the API. 4 is the EnergyZero value for day prices.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">4</td>
+                        <td class="io-name">BlockMinutes - control block length in minutes, 1 to 1440</td>
+                        <td class="io-init center">60</td>
+                        <td class="io-descr">
+                            <div class="descr">Length of one control block. Raw points are
+                            averaged into blocks of this length. The effective length is
+                            never shorter than the detected source step and is rounded down
+                            to a whole multiple of it.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">5</td>
+                        <td class="io-name">Surcharge - euro per kWh excluding VAT</td>
+                        <td class="io-init center">0.12</td>
+                        <td class="io-descr">
+                            <div class="descr">Fixed surcharge of the energy supplier plus
+                            energy tax, in euro per kWh, excluding VAT. Added to the raw
+                            market price before VAT is applied.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">6</td>
+                        <td class="io-name">Vat - percentage added on top of raw plus surcharge</td>
+                        <td class="io-init center">21</td>
+                        <td class="io-descr">
+                            <div class="descr">VAT percentage. All in price =
+                            (raw + Surcharge) * (1 + Vat / 100).</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">7</td>
+                        <td class="io-name">LookAhead - hours ahead for MinAhead and MaxAhead, 1 to 24</td>
+                        <td class="io-init center">6</td>
+                        <td class="io-descr">
+                            <div class="descr">Horizon for the MinAhead and MaxAhead outputs.
+                            Clamped to the range 1 to 24 hours.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">8</td>
+                        <td class="io-name">PctCheap - percentile for the cheap threshold</td>
+                        <td class="io-init center">25</td>
+                        <td class="io-descr">
+                            <div class="descr">Percentile over the window from the current
+                            block to 24 hours ahead that defines the ThrCheap output.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr input center">9</td>
+                        <td class="io-name">PctExpensive - percentile for the expensive threshold, at least PctCheap</td>
+                        <td class="io-init center">75</td>
+                        <td class="io-descr">
+                            <div class="descr">Percentile that defines the ThrExpensive
+                            output. Clamped so it is never below PctCheap.</div>
+                        </td>
+                    </tr>
+                </table>
+            </div>
+
+            <!-- Chapter 3 - Outputs -->
+            <h2 class="t-line">
+                <a id="auto_index_anchor_3_"></a>
+                <span class="t-chapter">3.</span>
+                <span class="t-text">Outputs</span>
+            </h2>
+            <div>
+                <table class="table-out">
+                    <tr>
+                        <th class="io-nr center">No.</th>
+                        <th class="io-name">Name</th>
+                        <th class="io-init center">Initialisation</th>
+                        <th class="o-sbc center">SBC</th>
+                        <th class="io-descr">Description</th>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">1</td>
+                        <td class="io-name">PriceNow - all in price this hour</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">All in price of the current control block in
+                            euro per kWh.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">2</td>
+                        <td class="io-name">ThrCheap - cheap percentile threshold over the next 24 hours</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">PctCheap percentile of the all in prices from
+                            the current block to 24 hours ahead, with linear interpolation
+                            between ordered samples. Compare PriceNow against this with a
+                            standard comparator to detect cheap blocks.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">3</td>
+                        <td class="io-name">ThrExpensive - expensive percentile threshold over the next 24 hours</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">PctExpensive percentile over the same window
+                            as ThrCheap.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">4</td>
+                        <td class="io-name">MaxAhead - highest all in price within LookAhead hours</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Highest all in price of the blocks strictly
+                            after the current one, up to LookAhead hours. When no future
+                            block is known it equals PriceNow.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">5</td>
+                        <td class="io-name">MinAhead - lowest all in price within LookAhead hours</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Lowest all in price of the blocks strictly
+                            after the current one, up to LookAhead hours. When no future
+                            block is known it equals PriceNow.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">6</td>
+                        <td class="io-name">AvgPrice - average all in price over the next 24 hours</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Average all in price over the window from the
+                            current block to 24 hours ahead.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">7</td>
+                        <td class="io-name">Rank - position of the current block, 1 is cheapest</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Position of the current block when all blocks
+                            in the 24 hour window are sorted by price, 1 is the cheapest.
+                            0 when no valid data is available.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">8</td>
+                        <td class="io-name">BlocksKnown - blocks in the 24 hour window</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Number of known blocks from the current block
+                            to 24 hours ahead. Late in the day, before the next day is
+                            published, this drops below a full day.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">9</td>
+                        <td class="io-name">StepMinutes - detected source resolution in minutes</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Detected publication step of the source data:
+                            60 for hourly prices, 15 for quarter hour prices.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">10</td>
+                        <td class="io-name">DataAge - hours since the last successful fetch</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Age of the data in hours. 9999 when no fetch
+                            has ever succeeded.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">11</td>
+                        <td class="io-name">Heartbeat - toggles 0 and 1 on every successful recalculation</td>
+                        <td class="io-init center">0</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Toggles between 0 and 1 on every successful
+                            recalculation and freezes when the data is missing or older
+                            than 36 hours. Wire this to a watchdog: it is the only reliable
+                            failure signal.</div>
+                        </td>
+                    </tr>
+                    <tr>
+                        <td class="io-nr output center">12</td>
+                        <td class="io-name">Status - readable state</td>
+                        <td class="io-init string center">&quot;&quot;</td>
+                        <td class="o-sbc center">sbc</td>
+                        <td class="io-descr">
+                            <div class="descr">Readable state for visualisation and
+                            diagnosis, for example OK - 24 blocks - step 15 min - age 2.5 h,
+                            NO DATA, STALE or FETCH FAILED with the reason.</div>
+                        </td>
+                    </tr>
+                </table>
+                <div class="small">s = send, sbc = send by change</div>
+            </div>
+
+            <!-- Chapter 4 - Other -->
+            <h2 class="t-line">
+                <a id="auto_index_anchor_4_"></a>
+                <span class="t-chapter">4.</span>
+                <span class="t-text">Other</span>
+            </h2>
+            <table class="table-logic-info">
+                <tr>
+                    <th>Recalculation during start:</th>
+                    <td>Yes</td>
+                </tr>
+                <tr>
+                    <th>Module is retentive:</th>
+                    <td>Yes</td>
+                </tr>
+                <tr>
+                    <th>Internal designation:</th>
+                    <td>20501</td>
+                </tr>
+                <tr>
+                    <th>Category:</th>
+                    <td>Energy</td>
+                </tr>
+            </table>
+
+        </div>
+    </body>
+</html>

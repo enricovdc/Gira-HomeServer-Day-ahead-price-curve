@@ -1,0 +1,164 @@
+{
+  "module": {
+    "id": "20501",
+    "context": "energy.day_ahead_price_curve",
+    "category": "Energy",
+    "name": "Day ahead price curve",
+    "version": "1.0",
+    "hsl_filename": "20501_price_curve.hsl",
+
+    "inputs": [
+      {
+        "type": "number",
+        "identifier": "Trigger",
+        "init_value": 0,
+        "label": "Trigger - any change forces an immediate fetch"
+      },
+      {
+        "type": "string",
+        "identifier": "SourceUrl",
+        "init_value": "https://api.energyzero.nl/v1/energyprices",
+        "label": "SourceUrl - day ahead price API endpoint"
+      },
+      {
+        "type": "number",
+        "identifier": "IntervalParam",
+        "init_value": 4,
+        "label": "IntervalParam - raw interval value passed to the API"
+      },
+      {
+        "type": "number",
+        "identifier": "BlockMinutes",
+        "init_value": 60,
+        "label": "BlockMinutes - control block length in minutes, 1 to 1440"
+      },
+      {
+        "type": "number",
+        "identifier": "Surcharge",
+        "init_value": 0.12,
+        "label": "Surcharge - euro per kWh excluding VAT"
+      },
+      {
+        "type": "number",
+        "identifier": "Vat",
+        "init_value": 21,
+        "label": "Vat - percentage added on top of raw plus surcharge"
+      },
+      {
+        "type": "number",
+        "identifier": "LookAhead",
+        "init_value": 6,
+        "label": "LookAhead - hours ahead for MinAhead and MaxAhead, 1 to 24"
+      },
+      {
+        "type": "number",
+        "identifier": "PctCheap",
+        "init_value": 25,
+        "label": "PctCheap - percentile for the cheap threshold"
+      },
+      {
+        "type": "number",
+        "identifier": "PctExpensive",
+        "init_value": 75,
+        "label": "PctExpensive - percentile for the expensive threshold, at least PctCheap"
+      }
+    ],
+
+    "outputs": [
+      {
+        "type": "number",
+        "identifier": "PriceNow",
+        "init_value": 0,
+        "label": "PriceNow - all in price this hour"
+      },
+      {
+        "type": "number",
+        "identifier": "ThrCheap",
+        "init_value": 0,
+        "label": "ThrCheap - cheap percentile threshold over the next 24 hours"
+      },
+      {
+        "type": "number",
+        "identifier": "ThrExpensive",
+        "init_value": 0,
+        "label": "ThrExpensive - expensive percentile threshold over the next 24 hours"
+      },
+      {
+        "type": "number",
+        "identifier": "MaxAhead",
+        "init_value": 0,
+        "label": "MaxAhead - highest all in price within LookAhead hours"
+      },
+      {
+        "type": "number",
+        "identifier": "MinAhead",
+        "init_value": 0,
+        "label": "MinAhead - lowest all in price within LookAhead hours"
+      },
+      {
+        "type": "number",
+        "identifier": "AvgPrice",
+        "init_value": 0,
+        "label": "AvgPrice - average all in price over the next 24 hours"
+      },
+      {
+        "type": "number",
+        "identifier": "Rank",
+        "init_value": 0,
+        "label": "Rank - position of the current block, 1 is cheapest"
+      },
+      {
+        "type": "number",
+        "identifier": "BlocksKnown",
+        "init_value": 0,
+        "label": "BlocksKnown - blocks in the 24 hour window"
+      },
+      {
+        "type": "number",
+        "identifier": "StepMinutes",
+        "init_value": 0,
+        "label": "StepMinutes - detected source resolution in minutes"
+      },
+      {
+        "type": "number",
+        "identifier": "DataAge",
+        "init_value": 0,
+        "label": "DataAge - hours since the last successful fetch"
+      },
+      {
+        "type": "number",
+        "identifier": "Heartbeat",
+        "init_value": 0,
+        "label": "Heartbeat - toggles 0 and 1 on every successful recalculation"
+      },
+      {
+        "type": "string",
+        "identifier": "Status",
+        "init_value": "",
+        "label": "Status - readable state"
+      }
+    ],
+
+    "store": [
+      {
+        "type": "string",
+        "identifier": "Curve",
+        "init_value": ""
+      },
+      {
+        "type": "number",
+        "identifier": "LastFetch",
+        "init_value": 0
+      }
+    ],
+
+    "timer": [
+      { "identifier": "Block" },
+      { "identifier": "Retry" }
+    ],
+
+    "scripts": [
+      { "filename": "hsl3_20501_price_curve.py" }
+    ]
+  }
+}
