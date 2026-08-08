@@ -214,6 +214,27 @@ class TestParser(ModuleTestCase):
         self.assertEqual(m._parse_prices({"prices": rows}),
                          [[1759320000.0, 0.2], [1759323600.0, 0.3]])
 
+    def test_utc_offset_timestamps(self):
+        m = self.make_module()
+        # 14:00+02:00 and 12:00Z are the same instant: 12:00 UTC.
+        rows = [{"price": 0.2, "readingDate": "2025-10-01T14:00:00+02:00"},
+                {"price": 0.3, "readingDate": "2025-10-01T15:00:00.000+0200"},
+                {"price": 0.4, "readingDate": "2025-10-01T11:00:00-01:00"}]
+        self.assertEqual(m._parse_prices({"Prices": rows[:2]}),
+                         [[1759320000.0, 0.2], [1759323600.0, 0.3]])
+        # 11:00-01:00 is also 12:00 UTC, so it deduplicates onto the first
+        # timestamp, keeping the last value
+        self.assertEqual(m._parse_prices({"Prices": rows}),
+                         [[1759320000.0, 0.4], [1759323600.0, 0.3]])
+
+    def test_duplicate_timestamps_deduplicated(self):
+        m = self.make_module()
+        rows = [{"price": 0.10, "readingDate": BASE},
+                {"price": 0.20, "readingDate": BASE},      # duplicated hour
+                {"price": 0.30, "readingDate": BASE + 3600}]
+        self.assertEqual(m._parse_prices({"Prices": rows}),
+                         [[float(BASE), 0.20], [float(BASE + 3600), 0.30]])
+
     def test_7_missing_price_entries_are_skipped(self):
         m = self.make_module()
         rows = [

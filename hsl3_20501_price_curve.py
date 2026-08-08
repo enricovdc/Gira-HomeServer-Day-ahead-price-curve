@@ -104,9 +104,14 @@ class LogicModule:
             self._calculate()
             self._schedule_next_block()
 
-            # Day ahead publication happens around 13:00 local time
+            # Day ahead publication happens around 13:00 local time. Fetch on
+            # the first block boundary after 13:00 whose publication we do not
+            # have yet, so long block lengths cannot miss the window.
             now = datetime.datetime.now()
-            if (now.hour == 13 and now.minute < 15) or self._data_stale():
+            publish = now.replace(hour=13, minute=0, second=0, microsecond=0)
+            publication_missing = (now >= publish
+                                   and self.last_fetch < publish.timestamp())
+            if publication_missing or self._data_stale():
                 self._start_fetch()
 
     # ------------------------------------------------------------------
@@ -224,8 +229,12 @@ class LogicModule:
         if not points:
             raise ValueError("Price list contains no usable points")
 
-        points.sort(key=lambda p: p[0])
-        return points
+        # Deduplicate by timestamp (a duplicated daylight saving hour would
+        # otherwise weigh double in its block average), keeping the last value.
+        unique = {}
+        for epoch, price in points:
+            unique[epoch] = price
+        return [[epoch, unique[epoch]] for epoch in sorted(unique)]
 
     def _handle_prices(self, points):
         self.fetch_running = False
@@ -400,16 +409,32 @@ class LogicModule:
         if not text:
             return None
         text = text.strip().replace("Z", "").replace("z", "")
+        text, offset_s = self._split_utc_offset(text)
         if "." in text:
             text = text.split(".")[0]
         for pattern in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"):
             try:
                 parsed = datetime.datetime.strptime(text, pattern)
-                epoch = calendar.timegm(parsed.timetuple())
+                epoch = calendar.timegm(parsed.timetuple()) - offset_s
                 return float(epoch - (epoch % 60))
             except ValueError:
                 continue
         return None
+
+    def _split_utc_offset(self, text):
+        """Splits a trailing +HH:MM, -HH:MM, +HHMM or -HHMM UTC offset off an
+        ISO timestamp. The date part also contains dashes, so only the exact
+        trailing forms are recognised."""
+        if len(text) >= 6 and text[-6] in "+-" and text[-3] == ":" \
+                and text[-5:-3].isdigit() and text[-2:].isdigit():
+            sign = -1 if text[-6] == "-" else 1
+            offset = int(text[-5:-3]) * 3600 + int(text[-2:]) * 60
+            return text[:-6], sign * offset
+        if len(text) >= 5 and text[-5] in "+-" and text[-4:].isdigit():
+            sign = -1 if text[-5] == "-" else 1
+            offset = int(text[-4:-2]) * 3600 + int(text[-2:]) * 60
+            return text[:-5], sign * offset
+        return text, 0
 
     def _first_key(self, item, keys):
         for key in keys:
