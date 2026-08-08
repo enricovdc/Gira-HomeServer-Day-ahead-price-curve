@@ -1,439 +1,443 @@
-"""LBS 20501 - Day ahead price curve (HSL3, Python 3.9).
+# -*- coding: iso-8859-15 -*-
+"""
+HSL3 logic module 20501 - Day ahead price curve
 
-Fetches the EPEX day ahead curve from an EnergyZero style API, normalises
-it into control blocks and publishes raw figures only. The module makes no
-decisions - all comparison and state logic belongs in the graphical logic
-editor with standard blocks.
+Provides the raw figures describing the day ahead price curve. The module
+deliberately makes NO decisions. Threshold comparison, state selection,
+offsets, guard rails and writing to hardware are built with standard blocks
+in the graphical logic editor.
 
-Parsing, step detection, block aggregation and the percentile maths live in
-small pure module level functions so an offline test script can exercise
-them without a HomeServer.
+Resolution handling
+-------------------
+Since 1 October 2025 the European day ahead market publishes 96 quarter hour
+prices per day instead of 24 hourly ones. The module assumes neither: it
+detects the raw step from the timestamps it receives and reports it on the
+output StepMinutes.
+
+Control resolution is a separate setting. BlockMinutes groups the raw points
+into control blocks by averaging, because a quarter hour is too short to
+switch a heat pump on. Run one instance with BlockMinutes 60 for slow thermal
+loads and a second with BlockMinutes 15 for a charger or a pump. Both expose
+the same output names.
+
+All price outputs are all in prices in euro per kWh, including surcharge and
+VAT. The heartbeat toggles on every successful recalculation and is meant to
+drive block 9031 Watchdog in the GLE.
+
+Fail behaviour: with missing or stale data every price output is set to 0 and
+the heartbeat stops.
 """
 
+import calendar
 import datetime
 import json
-import math
-import statistics
 import threading
 import time
 
-CHARSET = "iso-8859-15"
-
-LIST_KEYS = ("Prices", "prices", "data", "items")
-PRICE_KEYS = ("price", "Price", "value")
-TS_KEYS = ("readingDate", "ReadingDate", "datetime", "start", "time")
-
-MIN_STEP_S = 60
-MAX_STEP_S = 3600
-STALE_LIMIT_H = 36.0
-REFRESH_AGE_H = 12.0
+MAX_DATA_AGE_S = 36 * 3600
 RETRY_S = 900
-FETCH_TIMEOUT_S = 20
-FETCH_HOUR = 13
-NEVER_FETCHED_AGE_H = 9999.0
+HTTP_TIMEOUT_S = 20
 
-PRICE_OUTPUTS = ("PriceNow", "ThrCheap", "ThrExpensive",
-                 "MaxAhead", "MinAhead", "AvgPrice")
+DEFAULT_STEP_S = 3600
 
-
-# ---------------------------------------------------------------------------
-# Pure helpers - no framework, no I/O, fully testable offline
-# ---------------------------------------------------------------------------
-
-def parse_timestamp(value):
-    """Return epoch seconds from an epoch number, epoch string or ISO 8601
-    string. Naive timestamps are treated as UTC (EnergyZero publishes UTC).
-    Raises ValueError on anything unusable."""
-    if isinstance(value, bool):
-        raise ValueError("boolean is not a timestamp")
-    if isinstance(value, (int, float)):
-        v = float(value)
-        if v > 1e12:            # epoch in milliseconds
-            v /= 1000.0
-        return int(v)
-    if isinstance(value, bytes):
-        value = value.decode(CHARSET, "replace")
-    if isinstance(value, str):
-        s = value.strip()
-        if not s:
-            raise ValueError("empty timestamp")
-        try:
-            v = float(s)
-            if v > 1e12:
-                v /= 1000.0
-            return int(v)
-        except ValueError:
-            pass
-        if s.endswith(("Z", "z")):
-            s = s[:-1] + "+00:00"
-        dt = datetime.datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=datetime.timezone.utc)
-        return int(dt.timestamp())
-    raise ValueError("unsupported timestamp %r" % (value,))
-
-
-def parse_prices(payload):
-    """Parse an EnergyZero style payload into a sorted list of
-    (epoch_seconds, raw_price) tuples, deduplicated by timestamp.
-
-    Accepted shapes: a dict holding the list under Prices, prices, data or
-    items, or a top level list. Value keys: price, Price, value. Timestamp
-    keys: readingDate, ReadingDate, datetime, start, time. Entries missing
-    either key, or with unparsable values, are skipped. Raises ValueError
-    when nothing usable remains."""
-    if isinstance(payload, (bytes, str)):
-        payload = json.loads(payload)
-    rows = None
-    if isinstance(payload, list):
-        rows = payload
-    elif isinstance(payload, dict):
-        for key in LIST_KEYS:
-            if isinstance(payload.get(key), list):
-                rows = payload[key]
-                break
-    if rows is None:
-        raise ValueError("no price list found in payload")
-    points = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        price = None
-        for key in PRICE_KEYS:
-            if key in row and row[key] is not None:
-                price = row[key]
-                break
-        ts = None
-        for key in TS_KEYS:
-            if key in row and row[key] is not None:
-                ts = row[key]
-                break
-        if price is None or ts is None:
-            continue
-        try:
-            points[parse_timestamp(ts)] = float(price)
-        except (ValueError, TypeError):
-            continue
-    if not points:
-        raise ValueError("no usable price entries in payload")
-    return sorted(points.items())
-
-
-def detect_step(timestamps):
-    """Detected raw publication step in seconds: the median gap between
-    consecutive timestamps, clamped to 60..3600. The median makes a single
-    daylight saving gap of 0 or 2 hours harmless."""
-    if len(timestamps) < 2:
-        return MAX_STEP_S
-    gaps = [b - a for a, b in zip(timestamps, timestamps[1:]) if b > a]
-    if not gaps:
-        return MAX_STEP_S
-    step = int(statistics.median(gaps))
-    return max(MIN_STEP_S, min(MAX_STEP_S, step))
-
-
-def block_length(step_s, block_minutes):
-    """Effective block length in seconds: never shorter than the detected
-    step, always a whole multiple of it."""
-    block_s = int(max(1, min(1440, block_minutes))) * 60
-    if block_s < step_s:
-        return step_s
-    return (block_s // step_s) * step_s
-
-
-def aggregate_blocks(points, step_s, block_minutes):
-    """Aggregate raw (epoch, price) points into control blocks by averaging.
-    Blocks are aligned to the UTC epoch grid (a multiple of the block length),
-    which coincides with natural hour and quarter hour boundaries.
-    Returns (sorted list of (block_start_epoch, avg_price), block_seconds)."""
-    block_s = block_length(step_s, block_minutes)
-    sums = {}
-    for ts, price in points:
-        start = (int(ts) // block_s) * block_s
-        total, count = sums.get(start, (0.0, 0))
-        sums[start] = (total + price, count + 1)
-    blocks = sorted((start, total / count)
-                    for start, (total, count) in sums.items())
-    return blocks, block_s
-
-
-def percentile(values, pct):
-    """Percentile with linear interpolation between ordered samples
-    (numpy default). Raises ValueError on an empty list."""
-    if not values:
-        raise ValueError("percentile of empty list")
-    ordered = sorted(values)
-    if len(ordered) == 1:
-        return ordered[0]
-    p = max(0.0, min(100.0, float(pct)))
-    pos = p / 100.0 * (len(ordered) - 1)
-    lo = int(math.floor(pos))
-    hi = min(lo + 1, len(ordered) - 1)
-    return ordered[lo] + (ordered[hi] - ordered[lo]) * (pos - lo)
-
-
-def all_in_price(raw, surcharge, vat_pct):
-    """All in price = (raw + Surcharge) * (1 + Vat / 100)."""
-    return (raw + surcharge) * (1.0 + vat_pct / 100.0)
-
-
-def compute_stats(blocks, block_s, now, look_ahead_h, pct_cheap, pct_expensive):
-    """Statistics over all-in price blocks at time now, or None when the
-    current block is not covered by the curve.
-
-    Thresholds, AvgPrice, Rank and BlocksKnown use the window from the
-    current block to 24 hours ahead. MaxAhead and MinAhead cover blocks
-    strictly after the current one, up to LookAhead hours; when no future
-    block exists they fall back to PriceNow rather than 0, so a comparator
-    never sees a phantom cheap hour."""
-    current_start = (int(now) // block_s) * block_s
-    price_now = None
-    for start, price in blocks:
-        if start == current_start:
-            price_now = price
-            break
-    if price_now is None:
-        return None
-    window = [(s, p) for s, p in blocks
-              if current_start <= s < current_start + 24 * 3600]
-    window_prices = [p for _, p in window]
-    ahead = [p for s, p in blocks
-             if current_start < s <= current_start + look_ahead_h * 3600]
-    pct_expensive = max(pct_cheap, pct_expensive)
-    return {
-        "PriceNow": price_now,
-        "ThrCheap": percentile(window_prices, pct_cheap),
-        "ThrExpensive": percentile(window_prices, pct_expensive),
-        "MaxAhead": max(ahead) if ahead else price_now,
-        "MinAhead": min(ahead) if ahead else price_now,
-        "AvgPrice": sum(window_prices) / len(window_prices),
-        "Rank": 1 + sum(1 for p in window_prices if p < price_now),
-        "BlocksKnown": len(window),
-    }
-
-
-def build_query(interval, now):
-    """Query parameters for the EnergyZero API: from local midnight today
-    to local midnight in two days, expressed as UTC ISO timestamps."""
-    lt = time.localtime(now)
-    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
-                            0, 0, 0, 0, 0, -1))
-    def fmt(t):
-        return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
-    return {
-        "fromDate": fmt(midnight),
-        "tillDate": fmt(midnight + 2 * 86400),
-        "interval": int(interval),
-        "usageType": 1,
-        "inclBtw": "false",
-    }
-
-
-# ---------------------------------------------------------------------------
-# LogicModule
-# ---------------------------------------------------------------------------
 
 class LogicModule:
 
+    # ------------------------------------------------------------------
+    # Life cycle
+    # ------------------------------------------------------------------
+
     def __init__(self, hsl3):
         self.fw = hsl3
+        self.logger = None
         self.debug = None
-        self.points = []            # sorted list of (epoch, raw price)
+
+        # curve: list of [epoch_of_the_step, raw_price_eur_per_kwh]
+        self.curve = []
+        self.step_s = DEFAULT_STEP_S
         self.last_fetch = 0.0
+        self.fetch_running = False
         self.heartbeat = 0
-        self._fetching = False
-        self._block_s = 3600
-        self._source_url = "https://api.energyzero.nl/v1/energyprices"
-        self._interval = 4
-        self._block_minutes = 60
-        self._surcharge = 0.12
-        self._vat = 21.0
-        self._look_ahead = 6.0
-        self._pct_cheap = 25.0
-        self._pct_expensive = 75.0
 
-    def _now(self):
-        return time.time()
-
-    # -- framework hooks ----------------------------------------------------
+        self.source_url = "https://api.energyzero.nl/v1/energyprices"
+        self.interval_param = 4
+        self.block_minutes = 60
+        self.surcharge = 0.12
+        self.vat = 21.0
+        self.look_ahead = 6
+        self.pct_cheap = 25.0
+        self.pct_expensive = 75.0
 
     def on_init(self, inputs, store):
+        self.logger = self.fw.get_logger()
         self.debug = self.fw.create_debug_section()
-        self.debug.set("Fetches", 0)
-        self.debug.set("Errors", 0)
-        self.debug.set("Points", 0)
-        self._read_inputs(inputs)
-        self._load_store(store)
-        self.debug.set("Points", len(self.points))
-        self._recalc()
-        if self._needs_fetch(self._now()):
+
+        self._read_parameters(inputs)
+        self._restore_from_store(store)
+
+        self.debug.set("Curve points", len(self.curve))
+        self.debug.set("StepMinutes", self.step_s / 60)
+        self.debug.timestamp("Init")
+
+        self._calculate()
+        self._schedule_next_block()
+
+        if self._data_stale():
             self._start_fetch()
 
     def on_calc(self, inputs):
-        trigger_changed = bool(inputs["Trigger"].changed)
-        self._read_inputs(inputs)
-        self._recalc()
-        if trigger_changed:
+        self._read_parameters(inputs)
+
+        if inputs.changed("Trigger"):
             self._start_fetch()
+            return
+
+        self._calculate()
+        self._schedule_next_block()
 
     def on_timer(self, timer):
-        if timer["Retry"].changed:
+        if timer.changed("Retry"):
             self._start_fetch()
-        if timer["Block"].changed:
-            self._recalc()
-            if self._daily_fetch_due(self._now()):
+            return
+
+        if timer.changed("Block"):
+            self._calculate()
+            self._schedule_next_block()
+
+            # Day ahead publication happens around 13:00 local time
+            now = datetime.datetime.now()
+            if (now.hour == 13 and now.minute < 15) or self._data_stale():
                 self._start_fetch()
 
-    # -- input and store handling -------------------------------------------
+    # ------------------------------------------------------------------
+    # Parameters and persistence
+    # ------------------------------------------------------------------
 
-    def _read_inputs(self, inputs):
-        url = inputs["SourceUrl"].value
-        if isinstance(url, bytes):
-            url = url.decode(CHARSET, "replace")
-        url = (url or "").strip()
+    def _read_parameters(self, inputs):
+        url = self._as_text(inputs.value("SourceUrl"))
         if url:
-            self._source_url = url
-        self._interval = int(inputs["IntervalParam"].value)
-        self._block_minutes = int(max(1, min(1440, inputs["BlockMinutes"].value)))
-        self._surcharge = float(inputs["Surcharge"].value)
-        self._vat = float(inputs["Vat"].value)
-        self._look_ahead = float(max(1, min(24, inputs["LookAhead"].value)))
-        self._pct_cheap = float(max(0, min(100, inputs["PctCheap"].value)))
-        self._pct_expensive = float(max(self._pct_cheap,
-                                        min(100, inputs["PctExpensive"].value)))
+            self.source_url = url.strip()
 
-    def _load_store(self, store):
-        raw = store["Curve"].value
+        self.interval_param = int(
+            self._as_number(inputs.value("IntervalParam"), self.interval_param))
+
+        minutes = int(self._as_number(inputs.value("BlockMinutes"), self.block_minutes))
+        self.block_minutes = max(1, min(1440, minutes))
+
+        self.surcharge = self._as_number(inputs.value("Surcharge"), self.surcharge)
+        self.vat = self._as_number(inputs.value("Vat"), self.vat)
+
+        ahead = int(self._as_number(inputs.value("LookAhead"), self.look_ahead))
+        self.look_ahead = max(1, min(24, ahead))
+
+        cheap = self._as_number(inputs.value("PctCheap"), self.pct_cheap)
+        expensive = self._as_number(inputs.value("PctExpensive"), self.pct_expensive)
+        self.pct_cheap = max(0.0, min(100.0, cheap))
+        self.pct_expensive = max(self.pct_cheap, min(100.0, expensive))
+
+    def _restore_from_store(self, store):
+        raw = self._as_text(store.value("Curve"))
+        if raw:
+            try:
+                data = json.loads(raw)
+                self.curve = [[float(p[0]), float(p[1])] for p in data]
+                self.step_s = self._detect_step(self.curve)
+            except Exception:
+                self.curve = []
+                self._log("Stored curve unreadable, ignored")
+
+        self.last_fetch = self._as_number(store.value("LastFetch"), 0.0)
+
+    def _save_to_store(self):
         try:
-            if isinstance(raw, bytes):
-                raw = raw.decode(CHARSET, "replace")
-            data = json.loads(raw) if raw else None
-            pts = data.get("points") if isinstance(data, dict) else data
-            self.points = sorted((int(t), float(p)) for t, p in pts)
+            text = json.dumps([[int(p[0]), round(p[1], 6)] for p in self.curve])
+            self.fw.set_store("Curve", text.encode("iso-8859-15", "replace"))
+            self.fw.set_store("LastFetch", float(self.last_fetch))
         except Exception:
-            self.points = []
-        try:
-            self.last_fetch = float(store["LastFetch"].value or 0.0)
-        except (TypeError, ValueError):
-            self.last_fetch = 0.0
+            self._log_error("Saving curve failed")
 
-    # -- fetch scheduling ---------------------------------------------------
-
-    def _needs_fetch(self, now):
-        if not self.points or self.last_fetch <= 0:
-            return True
-        if (now - self.last_fetch) > REFRESH_AGE_H * 3600:
-            return True
-        if self.points[-1][0] <= now:       # curve no longer covers the future
-            return True
-        return False
-
-    def _daily_fetch_due(self, now):
-        lt = time.localtime(now)
-        if lt.tm_hour < FETCH_HOUR:
-            return False
-        today_publish = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday,
-                                     FETCH_HOUR, 0, 0, 0, 0, -1))
-        return self.last_fetch < today_publish
-
-    # -- fetching (daemon thread, marshalled back with run_in_context) ------
+    # ------------------------------------------------------------------
+    # Fetching
+    # ------------------------------------------------------------------
 
     def _start_fetch(self):
-        if self._fetching:
+        if self.fetch_running:
             return
-        self._fetching = True
-        url = self._source_url
-        params = build_query(self._interval, self._now()) if "?" not in url else None
-        worker = threading.Thread(target=self._fetch_worker,
-                                  args=(url, params), daemon=True)
-        worker.start()
+        self.fetch_running = True
+        threading.Thread(target=self._fetch_thread, daemon=True).start()
 
-    def _fetch_worker(self, url, params):
+    def _fetch_thread(self):
         try:
-            import requests
-            resp = requests.get(url, params=params, timeout=FETCH_TIMEOUT_S)
-            resp.raise_for_status()
-            points = parse_prices(resp.json())
-            self.fw.run_in_context(self._fetch_ok, (points,))
-        except Exception as exc:
-            self.fw.run_in_context(self._fetch_fail, ("%s" % exc,))
+            points = self._fetch_prices(self.source_url)
+            self.fw.run_in_context(self._handle_prices, (points,))
+        except Exception as error:
+            self.fw.run_in_context(self._handle_error, (str(error),))
 
-    def _fetch_ok(self, points):
-        self._fetching = False
-        now = self._now()
-        fresh = [(t, p) for t, p in points if t >= now - STALE_LIMIT_H * 3600]
-        if not fresh:
-            self._fetch_fail("payload contained no current data")
-            return
-        self.points = fresh
-        self.last_fetch = now
-        self.fw.set_store("Curve",
-                          json.dumps({"points": self.points}).encode(CHARSET, "replace"))
-        self.fw.set_store("LastFetch", float(now))
+    def _fetch_prices(self, base_url):
+        """Separate method so it can be replaced in a test."""
+        import requests
+
+        now = datetime.datetime.now()
+        start = now.strftime("%Y-%m-%dT00:00:00.000Z")
+        end = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%dT23:59:59.999Z")
+
+        params = {
+            "fromDate": start,
+            "tillDate": end,
+            "interval": self.interval_param,
+            "usageType": 1,
+            "inclBtw": "false",
+        }
+
+        response = requests.get(base_url, params=params, timeout=HTTP_TIMEOUT_S)
+        response.raise_for_status()
+        return self._parse_prices(response.json())
+
+    def _parse_prices(self, data):
+        """Accepts the EnergyZero shape and common variants from a local proxy."""
+        rows = None
+        if isinstance(data, dict):
+            for key in ("Prices", "prices", "data", "items"):
+                if isinstance(data.get(key), list):
+                    rows = data[key]
+                    break
+        elif isinstance(data, list):
+            rows = data
+
+        if not rows:
+            raise ValueError("No price list found in the response")
+
+        points = []
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            price = self._first_key(item, ("price", "Price", "value"))
+            stamp = self._first_key(
+                item, ("readingDate", "ReadingDate", "datetime", "start", "time"))
+            if price is None or stamp is None:
+                continue
+            epoch = self._to_epoch(stamp)
+            if epoch is None:
+                continue
+            points.append([epoch, float(price)])
+
+        if not points:
+            raise ValueError("Price list contains no usable points")
+
+        points.sort(key=lambda p: p[0])
+        return points
+
+    def _handle_prices(self, points):
+        self.fetch_running = False
+        self.curve = points
+        self.step_s = self._detect_step(points)
+        self.last_fetch = time.time()
+        self._save_to_store()
+
+        self.debug.set("Curve points", len(points))
+        self.debug.set("StepMinutes", self.step_s / 60)
+        self.debug.timestamp("Last fetch")
         self.fw.set_timer("Retry", 0)
-        self.debug.inc("Fetches")
-        self.debug.set("Points", len(self.points))
-        self._recalc()
 
-    def _fetch_fail(self, message):
-        self._fetching = False
-        self.debug.inc("Errors")
-        self.debug.log("fetch failed: %s" % message)
+        self._calculate()
+        self._schedule_next_block()
+
+    def _handle_error(self, message):
+        self.fetch_running = False
+        self.debug.log("Fetch failed: " + message)
+        self._log_error("Fetch failed: " + message)
         self.fw.set_timer("Retry", RETRY_S)
-        short = message.replace("|", "/").replace('"', "'")[:120]
-        self._recalc(status_override="FETCH FAILED - %s - retry in %d s"
-                                     % (short, RETRY_S))
+        self._calculate()
 
-    # -- output computation -------------------------------------------------
+    # ------------------------------------------------------------------
+    # Resolution handling
+    # ------------------------------------------------------------------
 
-    def _recalc(self, status_override=None):
-        now = self._now()
-        age_h = ((now - self.last_fetch) / 3600.0
-                 if self.last_fetch > 0 else NEVER_FETCHED_AGE_H)
-        step_s = detect_step([t for t, _ in self.points])
-        stats = None
-        if self.points and age_h <= STALE_LIMIT_H:
-            blocks, block_s = aggregate_blocks(self.points, step_s,
-                                               self._block_minutes)
-            allin = [(s, all_in_price(p, self._surcharge, self._vat))
-                     for s, p in blocks]
-            stats = compute_stats(allin, block_s, now, self._look_ahead,
-                                  self._pct_cheap, self._pct_expensive)
-        else:
-            block_s = block_length(step_s, self._block_minutes)
-        self._block_s = block_s
+    def _detect_step(self, points):
+        """Raw publication step in seconds, taken as the median gap between
+        consecutive timestamps. Robust against a missing point or a daylight
+        saving transition."""
+        if len(points) < 2:
+            return DEFAULT_STEP_S
+        gaps = []
+        for i in range(1, len(points)):
+            gap = points[i][0] - points[i - 1][0]
+            if 60 <= gap <= 3600:
+                gaps.append(gap)
+        if not gaps:
+            return DEFAULT_STEP_S
+        gaps.sort()
+        return int(gaps[len(gaps) // 2])
 
-        if stats is not None:
-            for key in PRICE_OUTPUTS:
-                self.fw.set_output(key, float(round(stats[key], 6)))
-            self.fw.set_output("Rank", int(stats["Rank"]))
-            self.fw.set_output("BlocksKnown", int(stats["BlocksKnown"]))
-            self.heartbeat = 1 - self.heartbeat
-            self.fw.set_output("Heartbeat", int(self.heartbeat))
-            status = ("OK - %d blocks - step %d min - age %.1f h"
-                      % (stats["BlocksKnown"], step_s // 60, age_h))
-        else:
-            # No valid data: publish hard zeros and deliberately do NOT
-            # toggle the heartbeat - a stalled heartbeat is the watchdog
-            # signal, because a price of 0 would read as spot cheap.
-            for key in PRICE_OUTPUTS:
-                self.fw.set_output(key, 0.0)
-            self.fw.set_output("Rank", 0)
-            self.fw.set_output("BlocksKnown", 0)
-            if not self.points:
-                status = "NO DATA"
-            elif age_h > STALE_LIMIT_H:
-                status = "STALE - data age %.1f h" % age_h
-            else:
-                status = "NO CURRENT BLOCK"
+    def _block_s(self):
+        """Control block length, never shorter than the raw step and always a
+        whole multiple of it."""
+        wanted = self.block_minutes * 60
+        step = max(60, int(self.step_s))
+        if wanted <= step:
+            return step
+        return (wanted // step) * step
 
-        self.fw.set_output("StepMinutes",
-                           float(step_s) / 60.0 if self.points else 0.0)
-        self.fw.set_output("DataAge",
-                           float(round(min(age_h, NEVER_FETCHED_AGE_H), 2)))
-        if status_override:
-            status = status_override
-        self.fw.set_output("Status", status.encode(CHARSET, "replace"))
+    def _blocks(self):
+        """Raw points averaged into control blocks."""
+        block = self._block_s()
+        buckets = {}
+        for epoch, price in self.curve:
+            key = epoch - (epoch % block)
+            buckets.setdefault(key, []).append(price)
+        return sorted([[k, sum(v) / len(v)] for k, v in buckets.items()])
 
-        next_boundary = (int(now) // block_s + 1) * block_s
-        self.fw.set_timer("Block", int(next_boundary - now) + 5)
+    # ------------------------------------------------------------------
+    # Calculation - figures only, no judgement
+    # ------------------------------------------------------------------
+
+    def _calculate(self):
+        now = time.time()
+        age_hours = (now - self.last_fetch) / 3600.0 if self.last_fetch else 999.0
+
+        block = self._block_s()
+        start = now - (now % block)
+        window = [b for b in self._blocks() if start <= b[0] < start + 24 * 3600]
+
+        price_now = None
+        for entry in window:
+            if entry[0] == start:
+                price_now = self._all_in(entry[1])
+                break
+
+        if not window or price_now is None or self._data_stale():
+            self._write_empty(age_hours)
+            return
+
+        values = [self._all_in(b[1]) for b in window]
+
+        thr_cheap = self._percentile(values, self.pct_cheap)
+        thr_expensive = self._percentile(values, self.pct_expensive)
+        average = sum(values) / len(values)
+
+        # Look ahead covers blocks AFTER the current one only
+        horizon = now + self.look_ahead * 3600
+        ahead = [self._all_in(b[1]) for b in window
+                 if start + block <= b[0] <= horizon]
+        max_ahead = max(ahead) if ahead else price_now
+        min_ahead = min(ahead) if ahead else price_now
+
+        rank = sorted(values).index(price_now) + 1
+
+        self.heartbeat = 1 - self.heartbeat
+
+        self.fw.set_output("PriceNow", float(round(price_now, 5)))
+        self.fw.set_output("ThrCheap", float(round(thr_cheap, 5)))
+        self.fw.set_output("ThrExpensive", float(round(thr_expensive, 5)))
+        self.fw.set_output("MaxAhead", float(round(max_ahead, 5)))
+        self.fw.set_output("MinAhead", float(round(min_ahead, 5)))
+        self.fw.set_output("AvgPrice", float(round(average, 5)))
+        self.fw.set_output("Rank", int(rank))
+        self.fw.set_output("BlocksKnown", int(len(values)))
+        self.fw.set_output("StepMinutes", float(self.step_s / 60.0))
+        self.fw.set_output("DataAge", float(round(age_hours, 2)))
+        self.fw.set_output("Heartbeat", int(self.heartbeat))
+        self.fw.set_output(
+            "Status",
+            "OK, {0} blocks of {1} min, source step {2} min".format(
+                len(values), int(block / 60), int(self.step_s / 60)
+            ).encode("iso-8859-15", "replace"))
+
+        self.debug.set("PriceNow", round(price_now, 4))
+        self.debug.set("ThrCheap", round(thr_cheap, 4))
+        self.debug.set("ThrExpensive", round(thr_expensive, 4))
+        self.debug.set("BlockMinutes", int(block / 60))
+        self.debug.set("Rank", rank)
+
+    def _write_empty(self, age_hours):
+        """No valid data. Price outputs to 0 and NO heartbeat, so the
+        watchdog in the GLE trips."""
+        for key in ("PriceNow", "ThrCheap", "ThrExpensive",
+                    "MaxAhead", "MinAhead", "AvgPrice"):
+            self.fw.set_output(key, 0.0)
+        self.fw.set_output("Rank", 0)
+        self.fw.set_output("BlocksKnown", 0)
+        self.fw.set_output("StepMinutes", float(self.step_s / 60.0))
+        self.fw.set_output("DataAge", float(round(age_hours, 2)))
+        self.fw.set_output(
+            "Status", "No valid price data".encode("iso-8859-15", "replace"))
+        self.debug.set("Status", "No valid price data")
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    def _all_in(self, raw_price):
+        return (raw_price + self.surcharge) * (1.0 + self.vat / 100.0)
+
+    def _percentile(self, values, pct):
+        if not values:
+            return 0.0
+        ordered = sorted(values)
+        if len(ordered) == 1:
+            return ordered[0]
+        position = (len(ordered) - 1) * (pct / 100.0)
+        low = int(position)
+        high = min(low + 1, len(ordered) - 1)
+        rest = position - low
+        return ordered[low] + (ordered[high] - ordered[low]) * rest
+
+    def _data_stale(self):
+        if not self.last_fetch:
+            return True
+        return (time.time() - self.last_fetch) > MAX_DATA_AGE_S
+
+    def _schedule_next_block(self):
+        block = self._block_s()
+        now = time.time()
+        wait = block - (now % block) + 5
+        self.fw.set_timer("Block", int(wait))
+
+    def _to_epoch(self, stamp):
+        if isinstance(stamp, (int, float)):
+            return float(int(stamp) - (int(stamp) % 60))
+        text = self._as_text(stamp)
+        if not text:
+            return None
+        text = text.strip().replace("Z", "").replace("z", "")
+        if "." in text:
+            text = text.split(".")[0]
+        for pattern in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"):
+            try:
+                parsed = datetime.datetime.strptime(text, pattern)
+                epoch = calendar.timegm(parsed.timetuple())
+                return float(epoch - (epoch % 60))
+            except ValueError:
+                continue
+        return None
+
+    def _first_key(self, item, keys):
+        for key in keys:
+            if key in item and item[key] is not None:
+                return item[key]
+        return None
+
+    def _as_text(self, value):
+        if value is None:
+            return ""
+        if isinstance(value, bytes):
+            return value.decode("iso-8859-15", "replace")
+        return str(value)
+
+    def _as_number(self, value, default):
+        try:
+            if value is None:
+                return default
+            if isinstance(value, bytes):
+                value = value.decode("iso-8859-15", "replace")
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _log(self, message):
+        if self.logger:
+            self.logger.info(message)
+
+    def _log_error(self, message):
+        if self.logger:
+            self.logger.error(message)
