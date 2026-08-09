@@ -81,7 +81,9 @@
                             Connect the output Heartbeat to block 9031 Watchdog with a
                             time well above one block length.
                             <br><br>
-                            With missing or stale data every price output is set to 0
+                            With missing or stale data - never fetched, older than 36
+                            hours, or a stored curve that has run out and no longer
+                            covers the current time - every price output is set to 0
                             and the heartbeat stops. Without a watchdog a comparator
                             reads that zero as spot cheap and loads everything to
                             maximum. The watchdog is not optional.
@@ -99,12 +101,20 @@
                             <br><br>
                             If fetching fails on a TLS error the certificate store of
                             the HomeServer is probably outdated. Put a small proxy on
-                            the local network and point Url at it.
+                            the local network and point SourceUrl at it. The parser is
+                            tolerant towards proxies: it accepts a top level list or
+                            the list keys Prices, prices, data and items, the value
+                            keys price, Price and value, and the timestamp keys
+                            readingDate, ReadingDate, datetime, start and time, as
+                            epoch numbers or ISO 8601 with Z or a numeric UTC offset.
+                            Duplicate timestamps are deduplicated.
                             <br><br>
                             The curve is stored retentively. After a restart or a failed
                             fetch the module keeps working on the last known curve.
-                            Fetching happens around 13:00 and whenever the data is
-                            stale; a failed attempt is retried after 15 minutes.
+                            Fetching happens at startup when the data is stale, on any
+                            change of Trigger, and on the first block boundary after
+                            13:00 local time for which that day's publication is still
+                            missing; a failed attempt is retried after 15 minutes.
                         </div>
                     </div>
                 </div>
@@ -132,8 +142,8 @@
                     <tr>
                         <td class="io-nr input center">2</td>
                         <td class="io-name">SourceUrl - price source</td>
-                        <td class="io-init string center">&quot;&quot;</td>
-                        <td class="io-descr"><div class="descr">Base URL of the price source. Leave empty for the default. Point this at a local proxy if the HomeServer cannot handle modern TLS.</div></td>
+                        <td class="io-init string center">https://api.energyzero.nl/v1/energyprices</td>
+                        <td class="io-descr"><div class="descr">Base URL of the price source, preset to the EnergyZero API. When the URL contains no query string the module appends the query itself (fromDate, tillDate, interval, usageType, inclBtw); a URL that already carries a query string is used unchanged. Point this at a local proxy if the HomeServer cannot handle modern TLS.</div></td>
                     </tr>
                     <tr>
                         <td class="io-nr input center">3</td>
@@ -145,7 +155,7 @@
                         <td class="io-nr input center">4</td>
                         <td class="io-name">BlockMinutes - control block length</td>
                         <td class="io-init center">60</td>
-                        <td class="io-descr"><div class="descr">Length of a control block. Rounded down to a whole multiple of the detected source step and never shorter than it. Use 60 for thermal loads and 15 for switchable ones.</div></td>
+                        <td class="io-descr"><div class="descr">Length of a control block, clamped to 1 to 1440 minutes. Rounded down to a whole multiple of the detected source step and never shorter than it. Use 60 for thermal loads and 15 for switchable ones.</div></td>
                     </tr>
                     <tr>
                         <td class="io-nr input center">5</td>
@@ -234,7 +244,7 @@
                         <td class="io-name">AvgPrice - average over 24 hours</td>
                         <td class="io-init center">0</td>
                         <td class="o-sbc center">sbc</td>
-                        <td class="io-descr"><div class="descr">Unweighted average over the whole window. Also the reference price for the cost meter module.</div></td>
+                        <td class="io-descr"><div class="descr">Unweighted average over the whole window. Also usable as a reference price for cost calculations in the visualisation.</div></td>
                     </tr>
                     <tr>
                         <td class="io-nr output center">7</td>
