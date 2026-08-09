@@ -1,7 +1,13 @@
 """Offline tests for LBS 20501 Day ahead price curve.
 
-Exercises the parser, step detection, block aggregation, percentile maths
-and the error path without a HomeServer. Run with:
+16 tests, no HomeServer required: the payload parser (all accepted shapes,
+UTC offset timestamps, deduplication, skipping of unusable entries, error
+payloads that must raise), step detection across daylight saving gaps,
+block aggregation and its fallback rules, percentile interpolation,
+initialisation from the stores, store persistence after a successful
+fetch, the failure path that keeps the previous curve and arms the retry
+timer, the stale-data zeroing with frozen heartbeat, and the output type
+contract (numbers numeric, Status bytes). Run with:
 
     python3 test_price_curve.py
 """

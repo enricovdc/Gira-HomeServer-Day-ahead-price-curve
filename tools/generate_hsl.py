@@ -10,18 +10,24 @@ module's config. Record layout:
         n_out | output labels | "version" | destination_port slot | base_path slot
   4999  optional translations (one line per language)
   5001  module definition: n_in | n_out | n_timers | n_stores |
-        calc-at-init | coded-formula flag | "HSL3.main.<context>"
-        (non-alphanumeric context characters become underscores)
+        calc-at-init (fixed 1) | coded-formula flag (fixed 0) |
+        "HSL3.main.<context>" (non-alphanumeric context characters
+        become underscores)
   5002  one per input:  index | init value | is_string
   5003  one per store:  index | init value | 1
-  5004  one per output: index | init value | round-to-binary | send mode | is_string
+  5004  one per output: index | init value | round-to-binary (fixed 0) |
+        send mode (fixed 1) | is_string
   5012  formula records: HSL3.set_input_name / set_store_name /
         set_timer_name / set_output_name for identifier access, then
         HSL3.load('<module>', '<base64 of gzip source, OS byte 0xff>')
 
-The file is written iso-8859-15, as the HomeServer expects. Labels, names and
-categories must not contain the pipe or double quote character - Experte does
-no escaping - and this script refuses to emit them.
+Like generator3, this script requires the plural config keys "stores" and
+"timers". The .hsl wrapper is written iso-8859-15, as the HomeServer
+expects; the embedded Python source is read and gzipped as UTF-8. Labels,
+names, identifiers and categories must not contain the pipe or double quote
+character - Experte does no escaping - and this script refuses to emit them.
+The -d flag is accepted for command line compatibility with generator3 but
+has no effect here.
 
 Verification: the 5000 record is the FIRST line and its field count must be
 4 + n_inputs + 1 + n_outputs + 1 + 2 (the two trailing port-forwarding slots):
@@ -83,8 +89,8 @@ def main():
 
     inputs = m.get("inputs", [])
     outputs = m.get("outputs", [])
-    stores = m.get("store", m.get("stores", []))
-    timers = m.get("timer", m.get("timers", []))
+    stores = m.get("stores", [])
+    timers = m.get("timers", [])
     name = check_text("name", m["name"])
     category = check_text("category", m["category"])
     version = check_text("version", m["version"])
@@ -92,6 +98,8 @@ def main():
     for io in inputs + outputs:
         check_text("label", io["label"])
         check_text("identifier", io.get("identifier", ""))
+    for entry in stores + timers:
+        check_text("identifier", entry.get("identifier", ""))
     for entry in stores:
         if "type" not in entry:
             sys.exit("ERROR: store entry %r has no type field"

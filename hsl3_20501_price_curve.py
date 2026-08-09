@@ -20,12 +20,34 @@ switch a heat pump on. Run one instance with BlockMinutes 60 for slow thermal
 loads and a second with BlockMinutes 15 for a charger or a pump. Both expose
 the same output names.
 
-All price outputs are all in prices in euro per kWh, including surcharge and
-VAT. The heartbeat toggles on every successful recalculation and is meant to
-drive block 9031 Watchdog in the GLE.
+Every price output (PriceNow, ThrCheap, ThrExpensive, MaxAhead, MinAhead,
+AvgPrice) is an all in price in euro per kWh, including surcharge and VAT.
+The remaining outputs are diagnostics: Rank, BlocksKnown, StepMinutes,
+DataAge, Heartbeat and Status. The heartbeat toggles on every successful
+recalculation and is meant to drive block 9031 Watchdog in the GLE.
 
-Fail behaviour: with missing or stale data every price output is set to 0 and
-the heartbeat stops.
+Fetch schedule
+--------------
+At startup when the stored data is stale, on any change of the Trigger
+input, on the first block boundary after 13:00 local time for which that
+day's publication has not been fetched yet, and 900 seconds after a failed
+attempt. Fetching runs in a daemon thread with a 20 second timeout;
+results are marshalled back with run_in_context.
+
+Parser tolerance
+----------------
+Besides the EnergyZero shape, the parser accepts a top level list, list
+keys prices, data and items, value keys price, Price and value, and
+timestamp keys readingDate, ReadingDate, datetime, start and time - as
+epoch numbers or ISO 8601 with Z or a numeric UTC offset (naive stamps
+count as UTC). Duplicate timestamps are deduplicated keeping the last
+value; unusable entries are skipped; a payload with nothing usable raises
+and leaves the previous curve untouched.
+
+Fail behaviour: with missing or stale data - never fetched, older than 36
+hours, or a curve that no longer covers the current time - every price
+output is set to 0, Rank and BlocksKnown are set to 0, and the heartbeat
+stops.
 """
 
 import calendar

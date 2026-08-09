@@ -2,7 +2,7 @@
   "module": {
     "id": "20501",
     "context": "vandecraats.energy",
-    "category": "Custom modules\\Energy\\Day ahead price curve",
+    "category": "Custom modules\\Energy",
     "name": "Day ahead price curve",
     "version": "3.0",
     "hsl_filename": "20501_price_curve.hsl",
@@ -67,7 +67,7 @@
         "type": "number",
         "identifier": "PriceNow",
         "init_value": 0,
-        "label": "PriceNow - all in price this hour"
+        "label": "PriceNow - all in price this block"
       },
       {
         "type": "number",
@@ -103,7 +103,7 @@
         "type": "number",
         "identifier": "Rank",
         "init_value": 0,
-        "label": "Rank - position of this hour"
+        "label": "Rank - position of this block"
       },
       {
         "type": "number",
