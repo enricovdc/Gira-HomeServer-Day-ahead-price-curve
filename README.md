@@ -22,24 +22,23 @@ change it.
 
 ## Build
 
-```
-python3 tools/generate_hsl.py -s config.json
-```
-
-The generator emits the HSL3 record layout verified against the open source
-girahs-hsl3 toolset (github.com/martinwelgraven/girahs-hsl3, an independent
-SDK, not affiliated with Gira) and its working example node: the 5000 expert
-info record, the 5001 module definition with the HSL3.main context reference,
-5002/5003/5004 init records, 5012 records that register the input, store,
-timer and output identifiers, and a 5012 HSL3.load record carrying the
-gzip plus base64 encoded Python source. The file is written iso-8859-15.
-
-Gira's official generator3 (partner.gira.de, requires Python 3.9) accepts the
-same config.json should you prefer to build with it:
+With the official Gira HSL3 SDK generator (Python 3.9):
 
 ```
 python generator3.cpython-39.pyc -s config.json -d
 ```
+
+Without the SDK:
+
+```
+python3 tools/generate_hsl.py -s config.json
+```
+
+Both produce the same file: the checked in 20501_price_curve.hsl was built
+with the official generator3 v0.1.251111 from the Gira HomeServer SDK, and
+tools/generate_hsl.py has been verified to produce byte identical output for
+this config. Note that generator3 requires the config keys "stores" and
+"timers" (plural).
 
 Verify the record 5000 field count after generation - it must be 29
 (4 + 9 inputs + 1 + 12 outputs + 1 + the 2 port forwarding slots):

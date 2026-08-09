@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""HSL3 .hsl generator for LBS 20501, following the community-verified format.
+"""HSL3 .hsl generator for LBS 20501 - byte identical to Gira's generator3.
 
-Gira distributes the official generator (generator3.cpython-39.pyc) only via
-partner.gira.de, which is not reachable from this build environment. This
-script instead emits the HSL3 record layout verified against the open source
-girahs-hsl3 toolset by Martin Welgraven (github.com/martinwelgraven/girahs-hsl3,
-an independent SDK, not affiliated with Gira) and its working example node:
+Fallback for environments without the official Gira HSL3 SDK generator
+(generator3.cpython-39.pyc, Python 3.9). The output has been verified byte
+for byte against generator3 v0.1.251111 from the official SDK for this
+module's config. Record layout:
 
   5000  expert info: "category\\name" | remanent | n_in | input labels |
         n_out | output labels | "version" | destination_port slot | base_path slot
   4999  optional translations (one line per language)
-  5001  module definition: <empty formula> | n_in | n_out | n_timers |
-        n_stores | calc-at-init | coded-formula flag | "HSL3.main.<context>"
+  5001  module definition: n_in | n_out | n_timers | n_stores |
+        calc-at-init | coded-formula flag | "HSL3.main.<context>"
+        (non-alphanumeric context characters become underscores)
   5002  one per input:  index | init value | is_string
   5003  one per store:  index | init value | 1
   5004  one per output: index | init value | round-to-binary | send mode | is_string
@@ -118,9 +118,11 @@ def main():
                 for t in tr.get("translation_outputs", [])]
         lines.append("|".join(rec))
 
-    lines.append('5001||%d|%d|%d|%d|1|0|"HSL3.main.%s"'
+    safe_context = "".join(c if c.isalnum() or c == "_" else "_"
+                           for c in context)
+    lines.append('5001|%d|%d|%d|%d|1|0|"HSL3.main.%s"'
                  % (len(inputs), len(outputs), len(timers), len(stores),
-                    context))
+                    safe_context))
 
     for idx, entry in enumerate(inputs, 1):
         lines.append("5002|%d|%s|%d"
@@ -156,7 +158,8 @@ def main():
                                          m.get("hsl_filename",
                                                "%s_module.hsl" % m["id"]))
     with open(target, "w", encoding="iso-8859-15", newline="\n") as fh:
-        fh.write("\n".join(lines) + "\n")
+        fh.write("\n".join(lines))     # official generator3 output has no
+                                       # trailing newline - stay byte identical
 
     expected = 4 + len(inputs) + 1 + len(outputs) + 1 + 2
     got = len(lines[0].split("|"))

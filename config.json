@@ -136,7 +136,7 @@
         "label": "Status - readable state"
       }
     ],
-    "store": [
+    "stores": [
       {
         "type": "string",
         "identifier": "Curve",
@@ -148,7 +148,7 @@
         "init_value": 0
       }
     ],
-    "timer": [
+    "timers": [
       {
         "identifier": "Block"
       },

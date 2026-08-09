@@ -1,5 +1,5 @@
 5000|"Custom modules\Energy\Day ahead price curve\Day ahead price curve"|1|9|"Trigger - manual fetch"|"SourceUrl - price source"|"IntervalParam - API interval value"|"BlockMinutes - control block length"|"Surcharge - per kWh excl VAT"|"Vat - percentage"|"LookAhead - window in hours"|"PctCheap - percentile cheap"|"PctExpensive - percentile expensive"|12|"PriceNow - all in price this hour"|"ThrCheap - threshold cheap"|"ThrExpensive - threshold expensive"|"MaxAhead - highest price in window"|"MinAhead - lowest price in window"|"AvgPrice - average over 24 hours"|"Rank - position of this hour"|"BlocksKnown - blocks in window"|"StepMinutes - detected source resolution"|"DataAge - hours since last fetch"|"Heartbeat - drives the watchdog"|"Status - readable state"|"3.0"|0|0
-5001||9|12|2|2|1|0|"HSL3.main.vandecraats.energy"
+5001|9|12|2|2|1|0|"HSL3.main.vandecraats_energy"
 5002|1|0|0
 5002|2|"https://api.energyzero.nl/v1/energyprices"|1
 5002|3|4|0
