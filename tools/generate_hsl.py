@@ -1,56 +1,73 @@
 #!/usr/bin/env python3
-"""Offline stand-in for Gira's HSL3 generator (generator3.cpython-39.pyc).
+"""HSL3 .hsl generator for LBS 20501, following the community-verified format.
 
-The official generator is closed-source Python 3.9 bytecode and is not
-available in this build environment. This script reproduces the documented
-parts of the deployable .hsl layout so the packaging pipeline and the
-record 5000 field-count invariant can be verified offline:
+Gira distributes the official generator (generator3.cpython-39.pyc) only via
+partner.gira.de, which is not reachable from this build environment. This
+script instead emits the HSL3 record layout verified against the open source
+girahs-hsl3 toolset by Martin Welgraven (github.com/martinwelgraven/girahs-hsl3,
+an independent SDK, not affiliated with Gira) and its working example node:
 
-  line 1: 5001 header (module id, name, version)
-  line 2: 5000 definition record - pipe delimited with quoted fields:
-          5000|"category\\name"|remanent|n_in|"label1"|...|n_out|"labelN"|"version"
-          field count must equal 4 + n_inputs + 1 + n_outputs + 1
-  then:   5002 input init records, 5003 output init records,
-          5004 store records, 5006 timer records,
-          5012 records carrying the zlib+base64 encoded Python source.
+  5000  expert info: "category\\name" | remanent | n_in | input labels |
+        n_out | output labels | "version" | destination_port slot | base_path slot
+  4999  optional translations (one line per language)
+  5001  module definition: <empty formula> | n_in | n_out | n_timers |
+        n_stores | calc-at-init | coded-formula flag | "HSL3.main.<context>"
+  5002  one per input:  index | init value | is_string
+  5003  one per store:  index | init value | 1
+  5004  one per output: index | init value | round-to-binary | send mode | is_string
+  5012  formula records: HSL3.set_input_name / set_store_name /
+        set_timer_name / set_output_name for identifier access, then
+        HSL3.load('<module>', '<base64 of gzip source, OS byte 0xff>')
 
-Records other than 5000 follow the conventions documented in the gira-hsl
-skill for the HSL2 release format; the exact HSL3 byte layout of those
-records is not publicly documented. Before importing into a production
-Experte project, regenerate with the official generator:
+The file is written iso-8859-15, as the HomeServer expects. Labels, names and
+categories must not contain the pipe or double quote character - Experte does
+no escaping - and this script refuses to emit them.
 
-    python generator3.cpython-39.pyc -s config.json -d
+Verification: the 5000 record is the FIRST line and its field count must be
+4 + n_inputs + 1 + n_outputs + 1 + 2 (the two trailing port-forwarding slots):
 
-The script refuses to emit any name, category or label containing the pipe
-or double quote character, mirroring the constraint that corrupts record
-5000 in Experte.
+    awk -F'|' 'NR==1{print NF}' 20501_price_curve.hsl
 
 Usage: python3 tools/generate_hsl.py [-s config.json] [-t out.hsl]
 """
 
 import argparse
 import base64
+import gzip
 import json
 import os
 import sys
-import zlib
 
 FORBIDDEN = ('|', '"')
 
 
 def check_text(kind, text):
     for ch in FORBIDDEN:
-        if ch in text:
+        if ch in str(text):
             sys.exit("ERROR: %s %r contains forbidden character %r"
                      % (kind, text, ch))
-    return text
+    return str(text)
 
 
 def fmt_init(entry):
     value = entry.get("init_value", 0)
     if entry["type"] == "string":
-        return '"%s"' % check_text("init value", str(value))
+        return '"%s"' % check_text("init value", value)
     return repr(value) if isinstance(value, float) else str(value)
+
+
+def encode_script(path):
+    """Gzip with fixed mtime and OS byte 0xff, base64 encoded - byte for
+    byte the transformation the girahs-hsl3 toolset applies for HSL3.load."""
+    with open(path, "r", encoding="utf-8") as fh:
+        src = fh.read()
+    data = gzip.compress(src.encode(), mtime=0)
+    data = data[:9] + b"\xff" + data[10:]
+    return base64.b64encode(data).decode()
+
+
+def formula_record(action):
+    return '5012|0|""|"%s"|""|0|0|0|0' % action
 
 
 def main():
@@ -66,46 +83,74 @@ def main():
 
     inputs = m.get("inputs", [])
     outputs = m.get("outputs", [])
-    store = m.get("store", m.get("stores", []))
+    stores = m.get("store", m.get("stores", []))
     timers = m.get("timer", m.get("timers", []))
     name = check_text("name", m["name"])
     category = check_text("category", m["category"])
     version = check_text("version", m["version"])
+    context = check_text("context", m["context"])
     for io in inputs + outputs:
         check_text("label", io["label"])
-    for entry in store:
+        check_text("identifier", io.get("identifier", ""))
+    for entry in stores:
         if "type" not in entry:
             sys.exit("ERROR: store entry %r has no type field"
                      % entry.get("identifier"))
 
-    source_blobs = []
-    for script in m.get("scripts", []):
-        path = os.path.join(base_dir, script["filename"])
-        with open(path, "rb") as fh:
-            source_blobs.append(fh.read())
-    payload = base64.b64encode(zlib.compress(b"\n".join(source_blobs))).decode()
-
-    lines = ['5001|%s|"%s"|"%s"' % (m["id"], name, version)]
+    lines = []
 
     rec = ["5000", '"%s\\%s"' % (category, name),
-           "1" if store else "0", str(len(inputs))]
+           "1" if stores else "0", str(len(inputs))]
     rec += ['"%s"' % i["label"] for i in inputs]
     rec.append(str(len(outputs)))
     rec += ['"%s"' % o["label"] for o in outputs]
     rec.append('"%s"' % version)
+    rec += ["0", "0"]        # destination_port and base_path input slots
     lines.append("|".join(rec))
 
+    for tr in m.get("translations", []):
+        rec = ["4999", '"%s"' % check_text("language", tr["language"]),
+               '"%s\\%s"' % (check_text("category", tr["category"]),
+                             check_text("name", tr["name"]))]
+        rec += ['"%s"' % check_text("label", t["label"])
+                for t in tr.get("translation_inputs", [])]
+        rec += ['"%s"' % check_text("label", t["label"])
+                for t in tr.get("translation_outputs", [])]
+        lines.append("|".join(rec))
+
+    lines.append('5001||%d|%d|%d|%d|1|0|"HSL3.main.%s"'
+                 % (len(inputs), len(outputs), len(timers), len(stores),
+                    context))
+
     for idx, entry in enumerate(inputs, 1):
-        lines.append("5002|%d|%s|1" % (idx, fmt_init(entry)))
+        lines.append("5002|%d|%s|%d"
+                     % (idx, fmt_init(entry),
+                        1 if entry["type"] == "string" else 0))
+    for idx, entry in enumerate(stores, 1):
+        lines.append("5003|%d|%s|1" % (idx, fmt_init(entry)))
     for idx, entry in enumerate(outputs, 1):
-        lines.append("5003|%d|%s|0|1" % (idx, fmt_init(entry)))
-    for idx, entry in enumerate(store, 1):
-        lines.append("5004|%d|%s" % (idx, fmt_init(entry)))
+        lines.append("5004|%d|%s|0|1|%d"
+                     % (idx, fmt_init(entry),
+                        1 if entry["type"] == "string" else 0))
+
+    for idx, entry in enumerate(inputs, 1):
+        lines.append(formula_record("HSL3.set_input_name(%d, '%s')"
+                                    % (idx, entry["identifier"])))
+    for idx, entry in enumerate(stores, 1):
+        lines.append(formula_record("HSL3.set_store_name(%d, '%s')"
+                                    % (idx, entry["identifier"])))
     for idx, entry in enumerate(timers, 1):
-        lines.append('5006|%d|"%s"' % (idx, check_text("timer",
-                                                       entry["identifier"])))
-    for pos in range(0, len(payload), 250):
-        lines.append("5012|%s" % payload[pos:pos + 250])
+        lines.append(formula_record("HSL3.set_timer_name(%d, '%s')"
+                                    % (idx, entry["identifier"])))
+    for idx, entry in enumerate(outputs, 1):
+        lines.append(formula_record("HSL3.set_output_name(%d, '%s')"
+                                    % (idx, entry["identifier"])))
+
+    for script in m.get("scripts", []):
+        path = os.path.join(base_dir, script["filename"])
+        module_name = os.path.splitext(os.path.basename(path))[0]
+        lines.append(formula_record("HSL3.load('%s', '%s')"
+                                    % (module_name, encode_script(path))))
 
     target = args.target or os.path.join(base_dir,
                                          m.get("hsl_filename",
@@ -113,8 +158,8 @@ def main():
     with open(target, "w", encoding="iso-8859-15", newline="\n") as fh:
         fh.write("\n".join(lines) + "\n")
 
-    expected = 4 + len(inputs) + 1 + len(outputs) + 1
-    got = len(lines[1].split("|"))
+    expected = 4 + len(inputs) + 1 + len(outputs) + 1 + 2
+    got = len(lines[0].split("|"))
     print("wrote %s" % target)
     print("record 5000 fields: %d (expected %d)" % (got, expected))
     if got != expected:
