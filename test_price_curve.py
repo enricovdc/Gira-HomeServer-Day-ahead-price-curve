@@ -1,6 +1,6 @@
 """Offline tests for LBS 20501 Day ahead price curve.
 
-16 tests, no HomeServer required: the payload parser (all accepted shapes,
+22 tests, no HomeServer required: the payload parser (all accepted shapes,
 UTC offset timestamps, deduplication, skipping of unusable entries, error
 payloads that must raise), step detection across daylight saving gaps,
 block aggregation and its fallback rules, percentile interpolation,
@@ -13,6 +13,8 @@ contract (numbers numeric, Status bytes). Run with:
 """
 
 import json
+import os
+import time
 import unittest
 
 import hsl3_20501_price_curve as mod
@@ -341,6 +343,108 @@ class TestModuleBehaviour(ModuleTestCase):
                 self.assertIsInstance(value, bytes)
             else:
                 self.assertIsInstance(value, (int, float), key)
+
+
+class LocalTimeCase(ModuleTestCase):
+    """Runs in Dutch local time, whatever the machine is set to."""
+
+    def setUp(self):
+        self._tz = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Amsterdam"
+        time.tzset()
+        super().setUp()
+
+    def tearDown(self):
+        super().tearDown()
+        if self._tz is None:
+            os.environ.pop("TZ")
+        else:
+            os.environ["TZ"] = self._tz
+        time.tzset()
+
+    def at(self, *local):
+        mod.time.now = time.mktime(local + (0, 0, 0, -1))
+        return mod.time.now
+
+
+class TestPublication(LocalTimeCase):
+
+    def simulate(self, publish_hour, block_minutes=60, days=3):
+        """Runs the module minute by minute against a source that publishes
+        tomorrow at publish_hour. Returns (attempts, minutes without price)."""
+        start = self.at(2026, 1, 12, 9, 0)
+        m = self.make_module(curve=[], last_fetch=0.0,
+                             block_minutes=block_minutes)
+        attempts, empty = [], []
+
+        def source():
+            attempts.append(mod.time.now)
+            ahead = 2 if time.localtime(mod.time.now).tm_hour >= publish_hour else 1
+            first, last = m._local_midnight(0), m._local_midnight(ahead)
+            m._handle_prices([[float(t), 0.1 + (t // 3600 % 24) * 0.01]
+                              for t in range(first, last, 3600)])
+
+        m._start_fetch = source
+        due = {}
+
+        def set_timer(key, seconds):
+            due[key] = mod.time.now + seconds if seconds else None
+
+        m.fw.set_timer = set_timer
+        source()
+        for minute in range(days * 1440):
+            mod.time.now = start + minute * 60
+            for key in ("Block", "Retry"):
+                if due.get(key) and due[key] <= mod.time.now:
+                    due[key] = None
+                    m.on_timer(FakeSlots({}, changed=(key,)))
+            if m.fw.outputs["PriceNow"] == 0.0:
+                empty.append(minute)
+        return attempts, empty
+
+    def test_late_publication_leaves_no_gap(self):
+        for block in (15, 60, 240):
+            attempts, empty = self.simulate(publish_hour=15, block_minutes=block)
+            self.assertEqual(empty, [], block)
+            # startup, then at most one per 15 minutes from 13:00 to 15:15
+            self.assertLessEqual(len(attempts), 1 + 3 * 11, block)
+
+    def test_publication_after_midnight_recovers(self):
+        # Never published in time: today's prices are fetched at midnight
+        attempts, empty = self.simulate(publish_hour=24)
+        self.assertLessEqual(len(empty), 3 * 16)
+
+    def test_complete_curve_is_not_fetched_again(self):
+        m = self.make_module()
+        self.at(2026, 1, 12, 14, 0)
+        m._handle_prices([[float(t), 0.2] for t in range(
+            m._local_midnight(0), m._local_midnight(2), 3600)])
+        self.assertEqual(m.fw.timers["Retry"], 0)
+        self.assertFalse(m._prices_wanted())
+
+
+class TestQuery(LocalTimeCase):
+
+    def test_window_starts_at_local_midnight(self):
+        m = self.make_module()
+        self.at(2026, 1, 12, 0, 30)
+        q = m._query("https://example.org/prices")
+        self.assertEqual(q["fromDate"], "2026-01-11T23:00:00.000Z")
+        self.assertEqual(q["tillDate"], "2026-01-13T22:59:59.999Z")
+        self.at(2026, 7, 12, 0, 30)
+        self.assertEqual(m._query("https://example.org/prices")["fromDate"],
+                         "2026-07-11T22:00:00.000Z")
+
+    def test_window_on_daylight_saving_days(self):
+        m = self.make_module()
+        self.at(2026, 3, 29, 12, 0)      # 23 hours
+        self.assertEqual(m._local_midnight(1) - m._local_midnight(0), 23 * 3600)
+        self.at(2026, 10, 25, 12, 0)     # 25 hours
+        self.assertEqual(m._local_midnight(1) - m._local_midnight(0), 25 * 3600)
+
+    def test_url_with_query_string_is_used_unchanged(self):
+        m = self.make_module()
+        self.assertIsNone(m._query("http://proxy.local/prices?day=today"))
 
 
 if __name__ == "__main__":

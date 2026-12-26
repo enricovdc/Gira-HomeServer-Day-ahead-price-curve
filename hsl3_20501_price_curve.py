@@ -28,11 +28,14 @@ recalculation and is meant to drive block 9031 Watchdog in the GLE.
 
 Fetch schedule
 --------------
-At startup when the stored data is stale, on any change of the Trigger
-input, on the first block boundary after 13:00 local time for which that
-day's publication has not been fetched yet, and 900 seconds after a failed
-attempt. Fetching runs in a daemon thread with a 20 second timeout;
-results are marshalled back with run_in_context.
+At startup and on every block boundary when prices are wanted, on any change
+of the Trigger input, and 900 seconds after an attempt that failed or that
+did not deliver what was wanted. Prices are wanted when the data is stale,
+when the curve no longer covers the current time, and from 13:00 local time
+for as long as the curve does not cover tomorrow. A source that publishes
+later than 13:00 is therefore asked again every 15 minutes until it does.
+Fetching runs in a daemon thread with a 20 second timeout; results are
+marshalled back with run_in_context.
 
 Parser tolerance
 ----------------
@@ -58,6 +61,7 @@ import time
 
 MAX_DATA_AGE_S = 36 * 3600
 RETRY_S = 900
+PUBLISH_HOUR = 13
 HTTP_TIMEOUT_S = 20
 
 DEFAULT_STEP_S = 3600
@@ -79,6 +83,7 @@ class LogicModule:
         self.step_s = DEFAULT_STEP_S
         self.last_fetch = 0.0
         self.fetch_running = False
+        self.retry_pending = False
         self.heartbeat = 0
 
         self.source_url = "https://api.energyzero.nl/v1/energyprices"
@@ -104,7 +109,7 @@ class LogicModule:
         self._calculate()
         self._schedule_next_block()
 
-        if self._data_stale():
+        if self._prices_wanted():
             self._start_fetch()
 
     def on_calc(self, inputs):
@@ -119,21 +124,18 @@ class LogicModule:
 
     def on_timer(self, timer):
         if timer.changed("Retry"):
-            self._start_fetch()
+            self.retry_pending = False
+            if self._prices_wanted():
+                self._start_fetch()
             return
 
         if timer.changed("Block"):
             self._calculate()
             self._schedule_next_block()
 
-            # Day ahead publication happens around 13:00 local time. Fetch on
-            # the first block boundary after 13:00 whose publication we do not
-            # have yet, so long block lengths cannot miss the window.
-            now = datetime.datetime.now()
-            publish = now.replace(hour=13, minute=0, second=0, microsecond=0)
-            publication_missing = (now >= publish
-                                   and self.last_fetch < publish.timestamp())
-            if publication_missing or self._data_stale():
+            # While a retry is pending the retry timer sets the pace, so short
+            # blocks do not add requests on top of it.
+            if self._prices_wanted() and not self.retry_pending:
                 self._start_fetch()
 
     # ------------------------------------------------------------------
@@ -204,21 +206,26 @@ class LogicModule:
         """Separate method so it can be replaced in a test."""
         import requests
 
-        now = datetime.datetime.now()
-        start = now.strftime("%Y-%m-%dT00:00:00.000Z")
-        end = (now + datetime.timedelta(days=1)).strftime("%Y-%m-%dT23:59:59.999Z")
+        response = requests.get(base_url, params=self._query(base_url),
+                                timeout=HTTP_TIMEOUT_S)
+        response.raise_for_status()
+        return self._parse_prices(response.json())
 
-        params = {
-            "fromDate": start,
-            "tillDate": end,
+    def _query(self, base_url):
+        """Query for today and tomorrow in local time, expressed in UTC. A URL
+        that already carries a query string is used unchanged."""
+        if "?" in base_url:
+            return None
+        pattern = "%Y-%m-%dT%H:%M:%S"
+        start = datetime.datetime.utcfromtimestamp(self._local_midnight(0))
+        end = datetime.datetime.utcfromtimestamp(self._local_midnight(2) - 1)
+        return {
+            "fromDate": start.strftime(pattern) + ".000Z",
+            "tillDate": end.strftime(pattern) + ".999Z",
             "interval": self.interval_param,
             "usageType": 1,
             "inclBtw": "false",
         }
-
-        response = requests.get(base_url, params=params, timeout=HTTP_TIMEOUT_S)
-        response.raise_for_status()
-        return self._parse_prices(response.json())
 
     def _parse_prices(self, data):
         """Accepts the EnergyZero shape and common variants from a local proxy."""
@@ -268,7 +275,10 @@ class LogicModule:
         self.debug.set("Curve points", len(points))
         self.debug.set("StepMinutes", self.step_s / 60)
         self.debug.timestamp("Last fetch")
-        self.fw.set_timer("Retry", 0)
+
+        # A successful answer can still lack tomorrow, because the source has
+        # not published it yet. Keep asking until it is there.
+        self._arm_retry(self._prices_wanted())
 
         self._calculate()
         self._schedule_next_block()
@@ -277,8 +287,12 @@ class LogicModule:
         self.fetch_running = False
         self.debug.log("Fetch failed: " + message)
         self._log_error("Fetch failed: " + message)
-        self.fw.set_timer("Retry", RETRY_S)
+        self._arm_retry(True)
         self._calculate()
+
+    def _arm_retry(self, wanted):
+        self.retry_pending = wanted
+        self.fw.set_timer("Retry", RETRY_S if wanted else 0)
 
     # ------------------------------------------------------------------
     # Resolution handling
@@ -417,6 +431,26 @@ class LogicModule:
         if not self.last_fetch:
             return True
         return (time.time() - self.last_fetch) > MAX_DATA_AGE_S
+
+    def _local_midnight(self, days_ahead):
+        """Epoch of local midnight today plus a number of calendar days. Goes
+        through the calendar, so days of 23 and 25 hours come out right."""
+        day = datetime.datetime.fromtimestamp(time.time()).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        return int((day + datetime.timedelta(days=days_ahead)).timestamp())
+
+    def _covers(self, epoch):
+        """True when the curve holds a price for the given moment or later."""
+        return bool(self.curve) and self.curve[-1][0] + self.step_s > epoch
+
+    def _prices_wanted(self):
+        now = time.time()
+        if self._data_stale() or not self._covers(now):
+            return True
+        if datetime.datetime.fromtimestamp(now).hour < PUBLISH_HOUR:
+            return False
+        # One second before the end of tomorrow must be covered
+        return not self._covers(self._local_midnight(2) - 1)
 
     def _schedule_next_block(self):
         block = self._block_s()

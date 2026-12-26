@@ -10,7 +10,10 @@ so the behaviour stays visible and editable for anyone who does not read
 Python. The module only does what no standard block can: fetch over HTTPS,
 parse JSON, hold a day of values and sort them for percentile and rank.
 
-Current version: **3.0** (see the changelog at the bottom).
+Current version: **3.1** (see the changelog at the bottom).
+
+How this module fits with the others, with worksheets for the logic editor:
+[Energy management on the Gira HomeServer](https://github.com/enricovdc/Gira-Homeserver-Energy-Management).
 
 ## Files
 
@@ -20,7 +23,7 @@ Current version: **3.0** (see the changelog at the bottom).
 | `config.json` | Generator configuration (inputs, outputs, stores, timers) |
 | `log20501.html` + `style.css` | F1 help for Experte |
 | `20501_price_curve.hsl` | The logic node, built with Gira's official generator3 |
-| `test_price_curve.py` | Offline test suite, 16 tests, no HomeServer needed |
+| `test_price_curve.py` | Offline test suite, 22 tests, no HomeServer needed |
 | `tools/generate_hsl.py` | Fallback generator, byte identical to generator3 output |
 
 ## How it works
@@ -29,16 +32,19 @@ Current version: **3.0** (see the changelog at the bottom).
 local proxy) in a daemon thread with a 20 second timeout, so the logic engine
 never blocks. A fetch is started:
 
-- at startup, when there is no stored curve or the stored data is stale,
+- at startup and on every block boundary, when prices are wanted,
 - on any change of the Trigger input,
-- on the first block boundary after 13:00 local time for which that day's
-  publication has not been fetched yet (day ahead prices publish around
-  13:00; this works for any block length),
-- 900 seconds after a failed attempt (Retry timer).
+- 900 seconds after an attempt that failed, or that succeeded without
+  delivering what was wanted (Retry timer).
+
+Prices are wanted when the data is older than 36 hours, when the curve no
+longer covers the current time, and from 13:00 local time for as long as the
+curve does not cover all of tomorrow. Some sources publish hours after the
+auction; the module keeps asking until tomorrow is there.
 
 When the module builds the request itself (SourceUrl contains no query
-string) it sends: `fromDate` and `tillDate` spanning today 00:00 local until
-two days later as UTC ISO timestamps, `interval` = the IntervalParam input,
+string) it sends: `fromDate` and `tillDate` spanning today 00:00 until
+tomorrow 23:59:59 local time, converted to UTC ISO timestamps, `interval` = the IntervalParam input,
 `usageType=1` and `inclBtw=false`. A SourceUrl that already carries a query
 string is used unchanged - useful for a local proxy.
 
@@ -58,6 +64,11 @@ between consecutive timestamps, clamped to 60..3600 seconds - the European
 day ahead market publishes 96 quarter hour prices per day since
 1 October 2025, and the module handles hourly and quarter hour sources
 without configuration. StepMinutes reports what was detected.
+
+**Check StepMinutes before relying on quarter hour blocks.** The interval
+values of the default source are not officially documented; third party
+documentation describes 4 as hourly. With an hourly source BlockMinutes 15
+falls back to 60 minute blocks.
 
 **Blocks.** Raw points are averaged into control blocks of BlockMinutes
 (clamped to 1..1440). The block length is never shorter than the detected
@@ -112,7 +123,7 @@ compares against its own threshold:
 | Force evaluation order | 9018 Telegram delay | 0.3 s in front of the AND |
 | Preload | 9002 AND, 2 in | cheap now and expensive ahead |
 | Price level | 17714 State machine | preload=3, cheap=2, expensive=0, else 1 |
-| Data alive | 9031 Watchdog | on Heartbeat, well above one block length |
+| Data alive | 9031 Watchdog | on Heartbeat, more than two block lengths: 9000 s for 60 minute blocks |
 
 ## Build
 
@@ -146,19 +157,27 @@ awk -F'|' 'NR==1{print NF}' 20501_price_curve.hsl
 python3 test_price_curve.py
 ```
 
-16 tests, no HomeServer required: hourly and quarter hour sources, block
+22 tests, no HomeServer required: hourly and quarter hour sources, block
 aggregation and the fallback rules (block never shorter than the step,
 rounded down to a whole multiple), step detection across daylight saving
 gaps, percentile interpolation with 1, 2 and 24 samples, all accepted
 payload shapes, UTC offset timestamps, timestamp deduplication, skipping of
 unusable entries, error payloads that must raise, the failure path that
-keeps the previous curve and the retry timer, initialisation from the
+keeps the previous curve and the retry timer, asking again until tomorrow
+is published, the query window in winter and summer time, a SourceUrl with
+its own query string, initialisation from the
 stores, store persistence after a successful fetch, the stale-data zeroing
 with frozen heartbeat, and the output type contract (numbers numeric,
 Status bytes).
 
 ## Changelog
 
+- **3.1** - Keeps asking every 15 minutes until tomorrow's prices are there.
+  Version 3.0 asked once after 13:00 and accepted an answer without tomorrow,
+  which left the module without prices from midnight until 13:00. The query
+  window now starts at local midnight instead of 00:00 UTC. A SourceUrl with
+  a query string is now really used unchanged. Watchdog advice corrected to
+  more than two block lengths. Inputs, outputs and stores are unchanged.
 - **3.0** - Day ahead price curve as delivered here: automatic step
   detection (hourly and quarter hour sources), BlockMinutes control blocks,
   percentile thresholds, rank, look ahead extremes, heartbeat watchdog

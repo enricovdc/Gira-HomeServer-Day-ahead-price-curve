@@ -79,7 +79,9 @@
                     <div class="box-text">
                         <div class="descr">
                             Connect the output Heartbeat to block 9031 Watchdog with a
-                            time well above one block length.
+                            time of more than two block lengths, for example 9000
+                            seconds for 60 minute blocks. The heartbeat alternates
+                            between 0 and 1, and only the 1 restarts the watchdog.
                             <br><br>
                             With missing or stale data - never fetched, older than 36
                             hours, or a stored curve that has run out and no longer
@@ -111,10 +113,11 @@
                             <br><br>
                             The curve is stored retentively. After a restart or a failed
                             fetch the module keeps working on the last known curve.
-                            Fetching happens at startup when the data is stale, on any
-                            change of Trigger, and on the first block boundary after
-                            13:00 local time for which that day's publication is still
-                            missing; a failed attempt is retried after 15 minutes.
+                            Fetching happens on any change of Trigger and, at startup and
+                            on block boundaries, when the data is stale, when the curve
+                            has run out, and from 13:00 local time until the prices of
+                            tomorrow are there. A failed or incomplete attempt is
+                            repeated after 15 minutes.
                         </div>
                     </div>
                 </div>
@@ -149,7 +152,7 @@
                         <td class="io-nr input center">3</td>
                         <td class="io-name">IntervalParam - API interval value</td>
                         <td class="io-init center">4</td>
-                        <td class="io-descr"><div class="descr">Raw interval value passed to the source. Check StepMinutes afterwards to confirm which resolution you actually received.</div></td>
+                        <td class="io-descr"><div class="descr">Raw interval value passed to the source. Check StepMinutes afterwards to confirm which resolution you actually received. With an hourly source, BlockMinutes 15 falls back to 60 minute blocks.</div></td>
                     </tr>
                     <tr>
                         <td class="io-nr input center">4</td>
